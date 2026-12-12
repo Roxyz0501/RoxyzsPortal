@@ -3,6 +3,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Command;
 using Dalamud.Interface;
+using Dalamud.Interface.Textures;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Roxyz0501.Dalamud.CommonUi;
@@ -21,7 +22,11 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ConfigurationStore settings;
     private LocalizedFonts fonts;
     private string catalogGlyphs = "";
-    private readonly HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false })
+    private readonly HttpClient http = new(new HttpClientHandler
+        {
+            AllowAutoRedirect = false,
+            AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Brotli
+        })
         { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 1024 * 1024 };
     private readonly CancellationTokenSource stop = new();
     private readonly CancellationTokenRegistration shutdown, unloading;
@@ -33,6 +38,12 @@ public sealed class Plugin : IDalamudPlugin
     private volatile bool installedChanged = true;
     private Task<CatalogResult>? pending;
     private Snapshot? snapshot;
+    private RowView[]? rows;
+    private string? rowLanguage;
+    private TimeZoneInfo? rowTimeZone;
+    private System.Globalization.CultureInfo? rowCulture;
+    private ImFontPtr rowFont;
+    private float rowWrap, rowFontSize;
     private bool open;
     private string status = "";
     private const string Command = "/roxyzsportal";
@@ -71,7 +82,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void Refresh(bool force)
     {
-        if (pending != null) return;
+        if (pending != null || (!force && snapshot?.IsFresh() == true)) return;
         var previous = snapshot;
         pending = Task.Run(() => catalog.Load(previous, force, stop.Token));
         status = "Loading";
@@ -93,12 +104,15 @@ public sealed class Plugin : IDalamudPlugin
             {
                 var result = pending.GetAwaiter().GetResult();
                 if (!ReferenceEquals(result.Data.Entries, snapshot?.Entries))
+                {
                     UpdateCatalogFonts(result.Data.Entries);
+                    rows = null;
+                    var current = result.Data.Entries.ToHashSet();
+                    foreach (var key in icons.Where(x => x.Value.IsCompleted && !current.Contains(x.Key)).Select(x => x.Key).ToArray())
+                        icons.Remove(key);
+                }
                 snapshot = result.Data;
                 status = result.Offline ? "Offline" : "";
-                var current = snapshot.Entries.ToHashSet();
-                foreach (var key in icons.Where(x => x.Value.IsCompleted && !current.Contains(x.Key)).Select(x => x.Key).ToArray())
-                    icons.Remove(key);
             }
             catch (Exception) { status = "FetchError"; }
             pending = null;
@@ -111,6 +125,7 @@ public sealed class Plugin : IDalamudPlugin
                 .ToDictionary(p => p.InternalName, StringComparer.OrdinalIgnoreCase);
             installed = groups
                 .ToDictionary(g => g.Key, g => g.Max(x => x.Version)!, StringComparer.OrdinalIgnoreCase);
+            rows = null;
         }
     }
 
@@ -159,17 +174,62 @@ public sealed class Plugin : IDalamudPlugin
         if (snapshot.Entries.Length == 0) ImGui.TextUnformatted(T("Empty"));
         if (ImGui.BeginChild("entries"))
         {
-            foreach (var row in snapshot.Entries)
+            var padding = ImGui.GetStyle().FramePadding;
+            float line = ImGui.GetTextLineHeight();
+            float width = Math.Max(1, ImGui.GetContentRegionAvail().X);
+            float icon = Math.Min(3 * line, width / 4);
+            float offset = padding.X + icon + ImGui.GetStyle().ItemSpacing.X;
+            float wrap = Math.Max(1, width - offset - padding.X - line);
+            var font = ImGui.GetFont();
+            float size = ImGui.GetFontSize();
+            if (rows == null || rowLanguage != settings.Value.Language ||
+                rowTimeZone != TimeZoneInfo.Local || !ReferenceEquals(rowCulture, System.Globalization.CultureInfo.CurrentCulture))
             {
-                ImGui.PushID(row.InternalName);
-                DrawRow(row);
+                rows = Array.ConvertAll(snapshot.Entries, PrepareRow);
+                rowLanguage = settings.Value.Language;
+                rowTimeZone = TimeZoneInfo.Local;
+                rowCulture = System.Globalization.CultureInfo.CurrentCulture;
+                rowWrap = 0;
+            }
+            if (rowWrap != wrap || rowFont != font || rowFontSize != size)
+            {
+                foreach (var view in rows) view.Measure(wrap);
+                rowWrap = wrap;
+                rowFont = font;
+                rowFontSize = size;
+            }
+            foreach (var view in rows)
+            {
+                ImGui.PushID(view.Entry.InternalName);
+                DrawRow(view, width, icon, offset, padding, line);
                 ImGui.PopID();
             }
         }
         ImGui.EndChild();
     }
 
-    private void DrawRow(Entry row)
+    private sealed class RowView(Entry entry, Version? version, bool update, string title, string summary, string dates)
+    {
+        public Entry Entry { get; } = entry;
+        public Version? Version { get; } = version;
+        public bool Update { get; } = update;
+        public string Title { get; } = title;
+        public string Summary { get; } = summary;
+        public string Dates { get; } = dates;
+        public float TitleHeight { get; private set; }
+        public float SummaryHeight { get; private set; }
+        public float TextHeight { get; private set; }
+        public ISharedImmediateTexture? Texture { get; set; }
+
+        public void Measure(float wrap)
+        {
+            TitleHeight = ImGui.CalcTextSize(Title, false, wrap).Y;
+            SummaryHeight = ImGui.CalcTextSize(Summary, false, wrap).Y;
+            TextHeight = TitleHeight + SummaryHeight + ImGui.CalcTextSize(Dates, false, wrap).Y;
+        }
+    }
+
+    private RowView PrepareRow(Entry row)
     {
         installed.TryGetValue(row.InternalName, out var version);
         bool update = version != null && version < row.AssemblyVersion;
@@ -179,20 +239,15 @@ public sealed class Plugin : IDalamudPlugin
             ? known.Japanese : row.Punchline ?? row.Description ?? "—";
         string title = $"{row.Name}   {row.AssemblyVersion}   ·   {state}";
         string dates = $"{T("Created")}  {Date(row.CreatedAt ?? known.Created)}      {T("Updated")}  {Date(row.LastUpdate)}";
+        return new RowView(row, version, update, title, summary, dates);
+    }
 
+    private void DrawRow(RowView view, float width, float icon, float offset, Vector2 padding, float line)
+    {
+        var row = view.Entry;
         ImGui.Separator();
         var start = ImGui.GetCursorScreenPos();
-        var padding = ImGui.GetStyle().FramePadding;
-        float gap = ImGui.GetStyle().ItemSpacing.X;
-        float line = ImGui.GetTextLineHeight();
-        float width = Math.Max(1, ImGui.GetContentRegionAvail().X);
-        float icon = Math.Min(3 * line, width / 4);
-        float offset = padding.X + icon + gap;
-        float wrap = Math.Max(1, width - offset - padding.X - line);
-        float titleHeight = ImGui.CalcTextSize(title, false, wrap).Y;
-        float summaryHeight = ImGui.CalcTextSize(summary, false, wrap).Y;
-        float textHeight = titleHeight + summaryHeight + ImGui.CalcTextSize(dates, false, wrap).Y;
-        float height = Math.Max(icon, textHeight) + 2 * padding.Y;
+        float height = Math.Max(icon, view.TextHeight) + 2 * padding.Y;
         bool expanded = expandedRows.Contains(row.InternalName);
         if (ImGui.Selectable("##entry", expanded, ImGuiSelectableFlags.None, new Vector2(width, height)))
         {
@@ -202,27 +257,27 @@ public sealed class Plugin : IDalamudPlugin
         }
         if (ImGui.IsItemVisible())
         {
-            DrawIcon(row, start + new Vector2(padding.X, (height - icon) / 2), new Vector2(icon));
+            DrawIcon(view, start + new Vector2(padding.X, (height - icon) / 2), new Vector2(icon));
             var draw = ImGui.GetWindowDrawList();
             var pos = start + new Vector2(offset, padding.Y);
-            var font = ImGui.GetFont();
-            var size = ImGui.GetFontSize();
             var normal = ImGui.GetColorU32(ImGuiCol.Text);
             var center = start + new Vector2(width - padding.X - line * 0.4f, height / 2);
             float r = line * 0.22f;
             var tip = expanded ? new Vector2(0, r) : new Vector2(r, 0);
             var edge = expanded ? new Vector2(r, 0) : new Vector2(0, r);
             draw.AddTriangleFilled(center - tip - edge, center - tip + edge, center + tip, normal);
-            draw.AddText(font, size, pos, normal, title, wrap);
-            pos.Y += titleHeight;
-            draw.AddText(font, size, pos, normal, summary, wrap);
-            pos.Y += summaryHeight;
-            draw.AddText(font, size, pos, expanded ? normal : ImGui.GetColorU32(ImGuiCol.TextDisabled), dates, wrap);
+            draw.AddText(rowFont, rowFontSize, pos, normal, view.Title, rowWrap);
+            pos.Y += view.TitleHeight;
+            draw.AddText(rowFont, rowFontSize, pos, normal, view.Summary, rowWrap);
+            pos.Y += view.SummaryHeight;
+            draw.AddText(rowFont, rowFontSize, pos, expanded ? normal : ImGui.GetColorU32(ImGuiCol.TextDisabled), view.Dates, rowWrap);
         }
         if (!expanded) return;
         ImGui.Indent();
-        if (!string.IsNullOrWhiteSpace(row.Description) && row.Description != summary)
+        if (!string.IsNullOrWhiteSpace(row.Description) && row.Description != view.Summary)
             ImGui.TextWrapped(row.Description);
+        var version = view.Version;
+        bool update = view.Update;
         if (version == null || update)
         {
             if (ImGui.Button(T(update ? "Upgrade" : "Download")))
@@ -262,13 +317,18 @@ public sealed class Plugin : IDalamudPlugin
     private static string Date(long? seconds) => seconds is > 0 and <= 253402300799
         ? DateTimeOffset.FromUnixTimeSeconds(seconds.Value).LocalDateTime.ToString("yyyy-MM-dd HH:mm") : "—";
 
-    private void DrawIcon(Entry row, Vector2 at, Vector2 size)
+    private void DrawIcon(RowView view, Vector2 at, Vector2 size)
     {
-        if (!icons.TryGetValue(row, out var task))
-            icons[row] = task = Task.Run(() => catalog.Icon(row, stop.Token));
+        if (view.Texture == null)
+        {
+            var row = view.Entry;
+            if (!icons.TryGetValue(row, out var task))
+                icons[row] = task = Task.Run(() => catalog.Icon(row, stop.Token));
+            if (task.IsCompletedSuccessfully && task.Result is { } path)
+                view.Texture = textures.GetFromFile(path);
+        }
         var draw = ImGui.GetWindowDrawList();
-        if (task.IsCompletedSuccessfully && task.Result is { } path &&
-            textures.GetFromFile(path).TryGetWrap(out var image, out _))
+        if (view.Texture != null && view.Texture.TryGetWrap(out var image, out _))
             draw.AddImage(image.Handle, at, at + size);
         else
         {
