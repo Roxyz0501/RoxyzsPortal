@@ -12,6 +12,11 @@ namespace RoxyzsPortal;
 
 public sealed class Plugin : IDalamudPlugin
 {
+    private const string Command = "/roxyzsportal";
+    private static readonly PluginCommand OpenCommand = new(Command, new InfoText(
+        Loc.Get("en", "Help"), Loc.Get("ja", "Help"), Loc.Get("de", "Help"), Loc.Get("fr", "Help"),
+        Loc.Get("ko", "Help"), Loc.Get("zh-Hans", "Help"), Loc.Get("zh-Hant", "Help")));
+    private readonly StandardPluginCommands commandsTab = new(OpenCommand);
     private static readonly PluginDependency[] Dependencies = [];
     private readonly StandardPluginInfo info = new(Dependencies);
     private readonly IDalamudPluginInterface pi;
@@ -46,7 +51,6 @@ public sealed class Plugin : IDalamudPlugin
     private float rowWrap, rowFontSize;
     private bool open;
     private string status = "";
-    private const string Command = "/roxyzsportal";
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IClientState client, IFramework framework,
         ITextureProvider textures, IGameLifecycle lifecycle, IPluginLog log)
@@ -60,8 +64,8 @@ public sealed class Plugin : IDalamudPlugin
         settings = new(pi.ConfigFile.FullName, (key, ex) => log.Warning(ex, "{Status}", key));
         var code = Loc.Resolve(settings.Value.Language, client.ClientLanguage, pi.UiLanguage);
         if (settings.Value.Language != code) settings.Edit(c => c.Language = code);
-        fonts = new(pi.UiBuilder.FontAtlas, KnownEntries.Items.Values.Select(x => x.Japanese));
-        commands.AddHandler(Command, new CommandInfo((_, _) => Open()) { HelpMessage = T("Help") });
+        fonts = CreateFonts("");
+        commands.AddHandler(Command, new CommandInfo((_, _) => Open()) { HelpMessage = OpenCommand.Description.Get(code) });
         pi.UiBuilder.OpenMainUi += Open;
         pi.UiBuilder.OpenConfigUi += Open;
         pi.UiBuilder.Draw += Draw;
@@ -129,13 +133,16 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
+    private LocalizedFonts CreateFonts(string catalogText) => new(pi.UiBuilder.FontAtlas,
+        KnownEntries.Items.Values.Select(x => x.Japanese).Append(catalogText)
+            .Concat(Loc.Codes.Select(commandsTab.GetFontText)));
+
     private void UpdateCatalogFonts(Entry[] entries)
     {
         var text = string.Concat(entries.Select(e => string.Concat(e.Name, e.Punchline, e.Description)));
         var glyphs = new string(text.Distinct().Order().ToArray());
         if (catalogGlyphs == glyphs) return;
-        var next = new LocalizedFonts(pi.UiBuilder.FontAtlas,
-            KnownEntries.Items.Values.Select(x => x.Japanese).Append(glyphs));
+        var next = CreateFonts(glyphs);
         fonts.Dispose();
         fonts = next;
         catalogGlyphs = glyphs;
@@ -157,7 +164,10 @@ public sealed class Plugin : IDalamudPlugin
             StandardPluginTabs.DrawStandardTrailingTabs(T("Settings"), "Settings", DrawSettings,
                 T("Language"), DrawLanguage, T("Support"), () => StandardPluginTabs.DrawSupportContent(
                 T("SupportHeading"), T("SupportBody"), T("Recipient"), T("SupportButton")),
-                StandardPluginInfo.Title(code), Dependencies.Length == 0 ? null : () => info.Draw(pi, code));
+                infoLabel: StandardPluginInfo.Title(code),
+                drawInfo: Dependencies.Length == 0 ? null : () => info.Draw(pi, code),
+                commandsLabel: StandardPluginCommands.Title(code),
+                drawCommands: () => commandsTab.Draw(code));
             ImGui.EndTabBar();
         }
         ImGui.End();
